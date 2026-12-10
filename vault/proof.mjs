@@ -1,6 +1,7 @@
 import { check, hex, jsonBytes, sha256, stable } from '../contracts.mjs';
-import { decodeCapture, captureLimits } from '../capture/frames.mjs';
+import { decodeLedger, captureLimits } from '../capture/frames.mjs';
 import { elfLimit } from '../capture/elf-image.mjs';
+import { handoverLimit, parseHandoverCredential } from '../capture/handover.mjs';
 import { TrialPlan } from '../trial/plan.mjs';
 import { comparePair } from './paired-trial.mjs';
 
@@ -8,8 +9,11 @@ const headerTag = Buffer.from('LPR1');
 const trailerSize = 32;
 export const planLimit = 256 * 1024;
 const reportLimit = 52 * 1024 * 1024;
-const names = ['plan', 'baselineCapture', 'baselineElf', 'candidateCapture', 'candidateElf', 'report'];
-const caps = [planLimit, captureLimits.bytes, elfLimit, captureLimits.bytes, elfLimit, reportLimit];
+const legacyNames = ['plan', 'baselineCapture', 'baselineElf', 'candidateCapture', 'candidateElf', 'report'];
+const legacyCaps = [planLimit, captureLimits.bytes, elfLimit, captureLimits.bytes, elfLimit, reportLimit];
+const names = [...legacyNames, 'baselineHandover', 'candidateHandover'];
+const caps = [...legacyCaps, handoverLimit, handoverLimit];
+const optionalParts = new Set(['baselineHandover', 'candidateHandover']);
 const headerSize = 8 + names.length * 4;
 export const proofLimit = headerSize + trailerSize + caps.reduce((a, b) => a + b);
 
@@ -27,7 +31,9 @@ function encodeProof(parts) {
   header.writeUInt16LE(names.length, 6);
   const payload = names.map((name, index) => {
     const bytes = parts[name];
-    check(Buffer.isBuffer(bytes) && bytes.length > 0 && bytes.length <= caps[index], 'proof-limit',
+    const optional = optionalParts.has(name);
+    check(Buffer.isBuffer(bytes) && (optional ? bytes.length <= caps[index]
+      : bytes.length > 0 && bytes.length <= caps[index]), 'proof-limit',
       `档案字段 ${name} 超过大小上限`);
     header.writeUInt32LE(bytes.length, 8 + index * 4);
     return bytes;
@@ -37,20 +43,32 @@ function encodeProof(parts) {
 }
 
 function decodeProof(bytes) {
-  check(Buffer.isBuffer(bytes) && bytes.length > headerSize + trailerSize && bytes.length <= proofLimit,
+  check(Buffer.isBuffer(bytes) && bytes.length > 8 + trailerSize && bytes.length <= proofLimit,
     'invalid-proof', '档案文件大小无效');
-  check(bytes.subarray(0, 4).equals(headerTag) &&
-    bytes.readUInt16LE(4) === 1 && bytes.readUInt16LE(6) === names.length,
-  'invalid-proof', '档案格式未知');
+  check(bytes.subarray(0, 4).equals(headerTag) && bytes.readUInt16LE(4) === 1,
+    'invalid-proof', '档案格式未知');
+  const count = bytes.readUInt16LE(6);
+  let layoutNames;
+  let layoutCaps;
+  let layoutHeaderSize;
+  if (count === names.length) {
+    layoutNames = names; layoutCaps = caps; layoutHeaderSize = headerSize;
+  } else if (count === legacyNames.length) {
+    // 换代功能之前冻结的六段档案仍可独立复验。
+    layoutNames = legacyNames; layoutCaps = legacyCaps; layoutHeaderSize = 8 + legacyNames.length * 4;
+  } else {
+    check(false, 'invalid-proof', '档案段数未知');
+  }
   const stop = bytes.length - trailerSize;
   check(sha256(bytes.subarray(0, stop)) === bytes.toString('hex', stop),
     'invalid-proof', '档案内部摘要不符');
-  let begin = headerSize;
+  let begin = layoutHeaderSize;
   const file = {};
-  for (const [index, name] of names.entries()) {
+  for (const [index, name] of layoutNames.entries()) {
     const size = bytes.readUInt32LE(8 + index * 4);
-    check(size > 0 && size <= caps[index] && begin + size <= stop,
-      'invalid-proof', `档案字段 ${name} 的长度无效`);
+    const optional = optionalParts.has(name) && count === names.length;
+    check((optional ? size <= layoutCaps[index] : size > 0 && size <= layoutCaps[index]) &&
+      begin + size <= stop, 'invalid-proof', `档案字段 ${name} 的长度无效`);
     file[name] = bytes.subarray(begin, begin + size);
     begin += size;
   }
@@ -60,14 +78,19 @@ function decodeProof(bytes) {
 
 function runPair(parts) {
   return comparePair(jsonBytes(parts.plan, '试验计划'), parts.baselineCapture,
-    parts.baselineElf, parts.candidateCapture, parts.candidateElf);
+    parts.baselineElf, parts.candidateCapture, parts.candidateElf, {
+      baselineHandover: parts.baselineHandover?.length ? parts.baselineHandover : undefined,
+      candidateHandover: parts.candidateHandover?.length ? parts.candidateHandover : undefined
+    });
 }
 
-export function produceProof(planInput, baselineCapture, baselineElf, candidateCapture, candidateElf) {
+export function produceProof(planInput, baselineCapture, baselineElf, candidateCapture, candidateElf, options = {}) {
   const plan = new TrialPlan(planInput);
   const parts = {
     plan: Buffer.from(stable(plan.snapshot())),
-    baselineCapture, baselineElf, candidateCapture, candidateElf
+    baselineCapture, baselineElf, candidateCapture, candidateElf,
+    baselineHandover: options.baselineHandover ?? Buffer.alloc(0),
+    candidateHandover: options.candidateHandover ?? Buffer.alloc(0)
   };
   const report = runPair(parts);
   const bytes = encodeProof({ ...parts, report: Buffer.from(stable(report)) });
@@ -83,6 +106,19 @@ export function replayProof(bytes, expectedDigest) {
   return { digest: sha256(bytes), report: freshlyComputed };
 }
 
+function handoverManifest(part) {
+  if (!part || part.length === 0) return null;
+  const credential = parseHandoverCredential(part);
+  return {
+    digest: sha256(part),
+    campaign: credential.campaign,
+    captureDigest: credential.captureDigest,
+    handovers: credential.handovers.map(edge => ({
+      id: edge.id, source: edge.source, lane: edge.lane, cycle: edge.cycle
+    }))
+  };
+}
+
 export function inspectProof(bytes, expectedDigest) {
   digestCheck(bytes, expectedDigest);
   const parts = decodeProof(bytes);
@@ -90,12 +126,14 @@ export function inspectProof(bytes, expectedDigest) {
     digest: sha256(bytes),
     plan: sha256(parts.plan),
     baseline: {
-      build: decodeCapture(parts.baselineCapture).build,
+      build: decodeLedger(parts.baselineCapture).build,
       capture: sha256(parts.baselineCapture), elf: sha256(parts.baselineElf)
     },
     candidate: {
-      build: decodeCapture(parts.candidateCapture).build,
+      build: decodeLedger(parts.candidateCapture).build,
       capture: sha256(parts.candidateCapture), elf: sha256(parts.candidateElf)
-    }
+    },
+    baselineHandover: handoverManifest(parts.baselineHandover),
+    candidateHandover: handoverManifest(parts.candidateHandover)
   };
 }

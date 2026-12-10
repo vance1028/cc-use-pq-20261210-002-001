@@ -1,12 +1,16 @@
-import { BenchImage, elfLimit } from '../capture/elf-image.mjs';
-import { normalizeRecording, recordingLimit } from '../capture/recorder.mjs';
-import { summarizeReport } from '../vault/summary.mjs';
-import { captureLimits } from '../capture/frames.mjs';
 import { check, decimal, integer, jsonBytes, TrialError } from '../contracts.mjs';
 import { reviewWindow } from '../trial/window.mjs';
 import { explain } from '../vault/paired-trial.mjs';
 import { archiveFile, loadFile } from '../vault/files.mjs';
 import { inspectProof, planLimit, produceProof, proofLimit, replayProof } from '../vault/proof.mjs';
+import { summarizeReport } from '../vault/summary.mjs';
+import { captureLimits, decodeLedger } from '../capture/frames.mjs';
+import { BenchImage, elfLimit } from '../capture/elf-image.mjs';
+import { normalizeRecording, recordingLimit } from '../capture/recorder.mjs';
+import {
+  buildGenerationRegistry, handoverLimit, parseHandoverCredential
+} from '../capture/handover.mjs';
+import { TrialPlan } from '../trial/plan.mjs';
 
 function loadCapture(path) {
   return loadFile(path, captureLimits.bytes);
@@ -16,13 +20,60 @@ function loadImage(path) {
   return loadFile(path, elfLimit);
 }
 
-function runCompare([config, captureA, imageA, captureB, imageB, out]) {
-  const plan = jsonBytes(loadFile(config, planLimit), '试验计划');
-  const trial = produceProof(plan, loadCapture(captureA), loadImage(imageA),
-    loadCapture(captureB), loadImage(imageB));
-  const save = archiveFile(out, trial.bytes, proofLimit);
-  return { campaign: trial.report.campaign, ...save, decision: trial.report.decision,
-    envelope: trial.report.envelope, lanes: trial.report.lanes };
+const handoverOptionNames = new Map([
+  ['baseline-handover', 'baselineHandover'],
+  ['base-handover', 'baselineHandover'],
+  ['handover-baseline', 'baselineHandover'],
+  ['candidate-handover', 'candidateHandover'],
+  ['cand-handover', 'candidateHandover'],
+  ['handover-candidate', 'candidateHandover']
+]);
+
+function parseCompareArgs(args) {
+  const positional = [];
+  const options = {};
+  for (let index = 0; index < args.length; index += 1) {
+    const arg = args[index];
+    if (arg.startsWith('--')) {
+      const name = arg.slice(2).replace(/_/g, '-');
+      const target = handoverOptionNames.get(name);
+      check(target, 'usage', `未知选项 ${arg}`);
+      const value = args[index + 1];
+      check(typeof value === 'string' && !value.startsWith('--'), 'usage', `选项 ${arg} 缺少凭据路径`);
+      options[target] = value;
+      index += 1;
+    } else {
+      positional.push(arg);
+    }
+  }
+  check(positional.length === 6 || positional.length === 7 || positional.length === 8,
+    'usage', usage());
+  const [config, captureA, imageA, captureB, imageB, out, baselineHo, candidateHo] = positional;
+  if (baselineHo && options.baselineHandover === undefined) options.baselineHandover = baselineHo;
+  if (candidateHo && options.candidateHandover === undefined) options.candidateHandover = candidateHo;
+  return { config, captureA, imageA, captureB, imageB, out, options };
+}
+
+function runCompare(args) {
+  const parsed = parseCompareArgs(args);
+  const plan = jsonBytes(loadFile(parsed.config, planLimit), '试验计划');
+  const baselineHandover = parsed.options.baselineHandover
+    ? loadFile(parsed.options.baselineHandover, handoverLimit) : undefined;
+  const candidateHandover = parsed.options.candidateHandover
+    ? loadFile(parsed.options.candidateHandover, handoverLimit) : undefined;
+  const trial = produceProof(plan, loadCapture(parsed.captureA), loadImage(parsed.imageA),
+    loadCapture(parsed.captureB), loadImage(parsed.imageB), { baselineHandover, candidateHandover });
+  const save = archiveFile(parsed.out, trial.bytes, proofLimit);
+  return {
+    campaign: trial.report.campaign, ...save,
+    decision: trial.report.decision,
+    envelope: trial.report.envelope,
+    lanes: trial.report.lanes,
+    handovers: {
+      baseline: trial.report.baseline.handovers,
+      candidate: trial.report.candidate.handovers
+    }
+  };
 }
 
 function runVerify([file, expected]) {
@@ -65,6 +116,34 @@ function runSummary([file, expected, lane]) {
   return { digest, ...summarizeReport(report, chosen) };
 }
 
+function runHandover(args) {
+  check(args.length === 2 || args.length === 3, 'usage', usage());
+  const [credentialFile, captureFile, planFile] = args;
+  const credential = parseHandoverCredential(loadFile(credentialFile, handoverLimit));
+  const frames = decodeLedger(loadCapture(captureFile));
+  const plan = planFile ? new TrialPlan(jsonBytes(loadFile(planFile, planLimit), '试验计划')) : null;
+  const registry = buildGenerationRegistry(frames, credential, plan);
+  return {
+    kind: credential.kind,
+    campaign: credential.campaign,
+    credentialCaptureDigest: credential.captureDigest,
+    captureDigest: frames.digest,
+    digestMatches: credential.captureDigest === frames.digest,
+    capture: { build: frames.build, rate: frames.rate, records: frames.records.length },
+    ...registry.view()
+  };
+}
+
+const handoverRoute = {
+  command: 'handover <换代凭据.json> <采集.ltx> [计划.json]',
+  arity: 'variadic',
+  run: runHandover
+};
+
+function usage() {
+  return [...strategies.values()].map(x => 'node bin/lockscope.mjs ' + x.command).join('\n');
+}
+
 const strategies = new Map([
   ['record', {
     command: 'record <原始记录文本> <ELF> <采集频率Hz> <输出采集>',
@@ -87,8 +166,8 @@ const strategies = new Map([
     run: ([file]) => new BenchImage(loadImage(file)).describe()
   }],
   ['compare', {
-    command: 'compare <计划> <基准采集> <基准ELF> <候选采集> <候选ELF> <输出档案>',
-    arity: 6,
+    command: 'compare <计划> <基准采集> <基准ELF> <候选采集> <候选ELF> <输出档案> [基准换代凭据] [候选换代凭据] [--baseline-handover <凭据>] [--candidate-handover <凭据>]',
+    arity: 'variadic',
     run: runCompare
   }],
   ['verify', {
@@ -105,12 +184,11 @@ const strategies = new Map([
     command: 'explain <档案> <外部摘要> <baseline|candidate> <序号>',
     arity: 4,
     run: runExplain
-  }]
+  }],
+  ['handover', handoverRoute],
+  ['handovers', { ...handoverRoute, command: 'handover <换代凭据.json> <采集.ltx> [计划.json]（别名 handovers）' }],
+  ['generation', { ...handoverRoute, command: 'handover <换代凭据.json> <采集.ltx> [计划.json]（别名 generation）' }]
 ]);
-
-function usage() {
-  return [...strategies.values()].map(x => 'node bin/lockscope.mjs ' + x.command).join('\n');
-}
 
 function run([name, ...args]) {
   if (name === '--help' && !args.length) {
@@ -118,7 +196,10 @@ function run([name, ...args]) {
     return;
   }
   const route = strategies.get(name);
-  check(route && route.arity === args.length, 'usage', usage());
+  check(route, 'usage', usage());
+  if (route.arity !== 'variadic') {
+    check(route.arity === args.length, 'usage', usage());
+  }
   console.log(JSON.stringify(route.run(args), null, 2));
 }
 

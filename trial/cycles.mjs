@@ -14,6 +14,9 @@ function observedRecord(row, image, plan) {
   if (info?.state === 'resolved' && !plan.expected(row.type, info.name)) {
     attributionIssue = 'wrong-feedback-symbol';
   }
+  const generation = row.generation && (row.generation.card || row.generation.generation)
+    ? { source: row.generation.source, card: row.generation.card ?? null, generation: row.generation.generation ?? null }
+    : null;
   return {
     seq: row.seq,
     source: row.source,
@@ -22,6 +25,7 @@ function observedRecord(row, image, plan) {
     atNs: row.ns === null ? null : String(row.ns),
     anchors: row.anchors,
     argument: row.argument,
+    generation,
     image: info ? { ...info, build: image.buildId, digest: image.digest, pc: asHex(row.pc) } : null,
     timingIssue: row.timingIssue,
     attributionIssue
@@ -111,7 +115,7 @@ function validateLevels(context, observations, request, finish) {
   }
 }
 
-function buildCycle(spec, trace, losses, overlap) {
+function buildCycle(spec, trace, losses, overlap, handover = null) {
   const context = { ...spec, issues: [] };
   const observations = sequence(trace);
   for (const row of observations) {
@@ -137,9 +141,24 @@ function buildCycle(spec, trace, losses, overlap) {
   if (settle && !level) {
     track(context, 'level-before-settle-missing', settle);
   }
+  let state = context.issues.length ? 'uncertain' : cancel ? 'cancelled' : 'complete';
+  // 换代交接是跨代承接阶段的唯一闸门：关系矛盾或无法确认时，
+  // 该在途周期保留“待核”，但不影响其他完整周期继续给出结论。
+  if (handover?.status === 'pending') {
+    track(context, handover.reason ?? 'handover-unconfirmed',
+      observations.find(row => row.seq === handover.seq) ?? null);
+    state = 'handover-pending';
+  }
   return {
     ...context,
-    state: context.issues.length ? 'uncertain' : cancel ? 'cancelled' : 'complete',
+    state,
+    handover: handover ? {
+      status: handover.status,
+      reason: handover.reason ?? null,
+      seq: handover.seq ?? null,
+      edges: handover.edges ?? [],
+      generations: handover.generations ?? []
+    } : null,
     request: request?.seq ?? null,
     stages: {
       drive: drive?.seq ?? null,
@@ -197,7 +216,7 @@ function groupObservations(observed, image, plan) {
   return { groups, losses, unmanaged };
 }
 
-export function reconstruct(plan, image, alignment) {
+export function reconstruct(plan, image, alignment, cycleHandovers = null) {
   const { groups, losses, unmanaged } = groupObservations(alignment.observed, image, plan);
   const conflicts = checkLaneOverlap(groups);
   const lossIndex = {
@@ -206,7 +225,8 @@ export function reconstruct(plan, image, alignment) {
   };
   return {
     cycles: plan.snapshot().cycles.map(spec =>
-      buildCycle(spec, groups.get(cycleKey(spec.lane, spec.cycle)), lossIndex, conflicts)),
+      buildCycle(spec, groups.get(cycleKey(spec.lane, spec.cycle)), lossIndex, conflicts,
+        cycleHandovers?.get(cycleKey(spec.lane, spec.cycle)) ?? null)),
     unmanaged,
     losses
   };

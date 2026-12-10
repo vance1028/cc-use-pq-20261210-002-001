@@ -69,7 +69,7 @@ function panelCoverage(cycle, rules) {
 
 function evaluate(cycle, rules) {
   const record = { lane: cycle.lane, cycle: cycle.cycle, sourceState: cycle.state };
-  if (cycle.state === 'uncertain') {
+  if (cycle.state === 'uncertain' || cycle.state === 'handover-pending') {
     return { ...record, status: 'insufficient-evidence', issues: cycle.issues, checks: null };
   }
   const source = stageIndex(cycle);

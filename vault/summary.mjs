@@ -33,6 +33,16 @@ function sideView(data, lane) {
     byCycle: countBy(cycles, row => row.state),
     byIssue: countBy(unresolved, row => row.reason),
     unresolved,
+    handovers: data.handovers ? {
+      mode: data.handovers.mode,
+      cycles: data.handovers.cycles.map(row => ({
+        lane: row.lane, cycle: row.cycle, status: row.status, reason: row.reason
+      })),
+      edges: data.handovers.edges.map(row => ({
+        id: row.id, lane: row.lane, cycle: row.cycle, state: row.state,
+        blockers: row.blockers
+      }))
+    } : null,
     clocks: data.clocks.map(row => ({
       source: row.source, unsynced: row.unsynced.length, invalidSpans: row.invalidSpans
     })),

@@ -42,7 +42,7 @@ function recordSemantics(record) {
   }
 }
 
-export function decodeCapture(bytes) {
+function decodeFrames(bytes, { monotonic }) {
   wire(Buffer.isBuffer(bytes) && bytes.length >= headerSize && bytes.length <= captureLimits.bytes,
     '采集文件尺寸超出限制');
   wire(bytes.subarray(0, 4).equals(magic) && bytes.readUInt16LE(4) === 1, '不支持的采集格式');
@@ -71,15 +71,30 @@ export function decodeCapture(bytes) {
     };
     wire(record.seq === records.length + 1, '采集序号中断，须使用丢失记录');
     recordSemantics(record);
-    const prior = previous.get(record.source);
-    wire(prior === undefined || record.tick > prior, '同一采集源的时钟逆行或重复');
+    if (monotonic) {
+      const prior = previous.get(record.source);
+      check(prior === undefined || record.tick > prior, 'capture-clock-regression',
+        '同一采集源的时钟逆行或重复');
+    }
     previous.set(record.source, record.tick);
     records.push(record);
   }
   return { build, rate, digest: sha256(bytes), records };
 }
 
-export function encodeCapture(buildId, rate, records) {
+// 旧 LSC1 来件的严格复验路径：同一来源的本地时钟必须按入账顺序严格递增。
+export function decodeCapture(bytes) {
+  return decodeFrames(bytes, { monotonic: true });
+}
+
+// 只核验帧结构与字段语义，不做跨代际的时钟单调检查。
+// 仅供随附换代交接凭据的采集使用；代际归属与代内次序由 handover 注册表裁定。
+export function decodeLedger(bytes) {
+  return decodeFrames(bytes, { monotonic: false });
+}
+
+export function encodeCapture(buildId, rate, records, options = {}) {
+  const { monotonic = true } = options;
   hex(buildId, 40, '构建身份');
   integer(rate, 1, 1_000_000_000, '时钟频率');
   wire(records.length > 0 && records.length <= captureLimits.records, '采集条数超出限制');
@@ -106,6 +121,10 @@ export function encodeCapture(buildId, rate, records) {
     bytes.writeUInt32LE(integer(row.cycle ?? 0, 0, 0xffffffff, '周期'), offset + 24);
     bytes.writeInt32LE(integer(row.argument ?? 0, -0x80000000, 0x7fffffff, '参数'), offset + 28);
   }
-  decodeCapture(bytes);
+  if (monotonic) {
+    decodeCapture(bytes);
+  } else {
+    decodeLedger(bytes);
+  }
   return bytes;
 }

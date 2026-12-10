@@ -26,6 +26,7 @@ function traceRow(side, record, origin) {
     relativeNs: origin !== null && record.atNs !== null
       ? String(BigInt(record.atNs) - origin) : null,
     argument: record.argument,
+    generation: record.generation ?? null,
     attribution: record.image,
     reason: record.timingIssue ?? record.attributionIssue
   };

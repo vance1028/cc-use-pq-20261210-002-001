@@ -10,6 +10,7 @@
   "scripts": {
     "test": "node --test",
     "build": "node bin/check.mjs",
-    "acceptance": "node demo/bench.mjs"
+    "acceptance": "node demo/bench.mjs",
+    "acceptance:handover": "node demo/handover-bench.mjs"
   }
 }

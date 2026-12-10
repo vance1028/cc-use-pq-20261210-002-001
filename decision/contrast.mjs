@@ -56,7 +56,8 @@ export function compareCycle(plan, baseline, candidate) {
     lane: baseline.lane, cycle: baseline.cycle, direction: baseline.direction,
     baselineState: baseline.state, candidateState: candidate.state
   };
-  if (baseline.state === 'uncertain' || candidate.state === 'uncertain') {
+  if (baseline.state === 'uncertain' || candidate.state === 'uncertain' ||
+    baseline.state === 'handover-pending' || candidate.state === 'handover-pending') {
     return {
       ...result, verdict: 'inconclusive', firstDifference: null, comparison: [],
       baselineIssues: baseline.issues, candidateIssues: candidate.issues

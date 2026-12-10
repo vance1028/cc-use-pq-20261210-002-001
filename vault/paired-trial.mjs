@@ -1,5 +1,4 @@
 import { BenchImage } from '../capture/elf-image.mjs';
-import { decodeCapture } from '../capture/frames.mjs';
 import { check } from '../contracts.mjs';
 import { alignCapture } from '../timing/registration.mjs';
 import { TrialPlan } from '../trial/plan.mjs';
@@ -7,25 +6,29 @@ import { reconstruct } from '../trial/cycles.mjs';
 import { summarizeLanes } from '../decision/lane-summary.mjs';
 import { evaluateEnvelope } from '../decision/envelope.mjs';
 import { compareTrials } from '../decision/contrast.mjs';
+import { loadCaptureRegistry } from '../capture/handover.mjs';
 
-function summarize(plan, captureBytes, imageBytes) {
-  const capture = decodeCapture(captureBytes);
+function summarize(plan, captureBytes, imageBytes, handoverBytes = null) {
   const image = new BenchImage(imageBytes);
+  const { capture, registry } = loadCaptureRegistry(captureBytes, handoverBytes, plan);
   check(capture.build === image.buildId, 'build-mismatch', '采集构建 ID 与提交的 ELF 不相符');
-  const alignment = alignCapture(capture, plan);
+  const alignment = alignCapture(capture, plan, registry);
   return {
     capture: capture.digest,
     records: capture.records.length,
     image: image.describe(),
     clocks: alignment.clocks,
-    ...reconstruct(plan, image, alignment)
+    handovers: registry ? registry.view() : null,
+    ...reconstruct(plan, image, alignment, registry?.cycleHandovers ?? null)
   };
 }
 
-export function comparePair(input, baselineCapture, baselineImage, candidateCapture, candidateImage) {
+export function comparePair(input, baselineCapture, baselineImage, candidateCapture, candidateImage, options = {}) {
+  // 第六参也允许直接传候选侧凭据 Buffer，便于库调用的简写形式。
+  const opts = Buffer.isBuffer(options) ? { candidateHandover: options } : options;
   const plan = new TrialPlan(input);
-  const baseline = summarize(plan, baselineCapture, baselineImage);
-  const candidate = summarize(plan, candidateCapture, candidateImage);
+  const baseline = summarize(plan, baselineCapture, baselineImage, opts.baselineHandover ?? null);
+  const candidate = summarize(plan, candidateCapture, candidateImage, opts.candidateHandover ?? null);
   const decision = compareTrials(plan, baseline, candidate);
   const envelope = {
     baseline: evaluateEnvelope(plan, baseline),
@@ -55,10 +58,40 @@ function sourceAt(side, seq) {
   for (const row of side.cycles) {
     const record = row.observations.find(item => item.seq === seq);
     if (record) {
-      return { scope: 'cycle', lane: row.lane, cycle: row.cycle, state: row.state, record };
+      return { scope: 'cycle', lane: row.lane, cycle: row.cycle, state: row.state,
+        handover: row.handover, record };
     }
   }
   return null;
+}
+
+function traceFor(side, selected) {
+  if (selected.scope !== 'cycle') return null;
+  const record = selected.record;
+  const anchorIndex = new Map(side.clocks.flatMap(clock =>
+    clock.anchors.map(anchor => [anchor.seq, { source: clock.source, ...anchor }])));
+  const calibration = record.anchors.map(seq => {
+    const anchor = anchorIndex.get(seq);
+    return anchor ? {
+      seq, tick: anchor.tick, ns: anchor.ns, source: anchor.source,
+      card: anchor.card ?? null, generation: anchor.generation ?? null
+    } : { seq, missing: true };
+  });
+  const generation = record.generation ?? null;
+  const sameGeneration = calibration.every(anchor => anchor.missing ||
+    (anchor.card === (generation?.card ?? null) &&
+      anchor.generation === (generation?.generation ?? null)));
+  return {
+    position: {
+      seq: record.seq,
+      // LSC1 头 40 字节、每条定长 40 字节，序号即原始入账位置。
+      frameOffset: 40 + (record.seq - 1) * 40,
+      capture: side.capture
+    },
+    card: generation ? { source: generation.source, id: generation.card, generation: generation.generation } : null,
+    calibration: { anchors: calibration, sameGeneration },
+    handover: selected.handover ?? null
+  };
 }
 
 export function explain(report, name, seq) {
@@ -81,6 +114,7 @@ export function explain(report, name, seq) {
     capture: side.capture,
     build: side.image.build,
     ...selected,
+    trace: traceFor(side, selected),
     decisionEvidence: mention
   };
 }
